@@ -1,0 +1,15 @@
+Stage 4C.5 — extracted XDMA XCI parameters
+Source: hardware_reference/current_xci/design_1_xdma_0_0_current_MM.xci
+
+PARAM_VALUE.xdma_axi_intf_mm = AXI_Memory_Mapped
+MODELPARAM_VALUE.XDMA_AXI_INTF_MM = 1
+MODELPARAM_VALUE.AXI_DATA_WIDTH = 128
+MODELPARAM_VALUE.AXI_ADDR_WIDTH = 64
+MODELPARAM_VALUE.H2C_XDMA_CHNL = 0x0F
+MODELPARAM_VALUE.C2H_XDMA_CHNL = 0x0F
+
+Interpretation:
+- This is the Memory-Mapped configuration, not an AXI-Stream configuration.
+- AXI_DATA_WIDTH=128 is the MM AXI data width; it does not establish an AXI-Stream width.
+- H2C_XDMA_CHNL/C2H_XDMA_CHNL are captured as raw IP parameters here. The effective instantiated channel counts must still be confirmed from the regenerated IP/RTL and libxdma probe output; do not infer usable channels solely from these masks.
+- The supplied snapshot is not edited. Do not hand-edit XCI XML as a substitute for Vivado IP customization and output-product regeneration.

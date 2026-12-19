@@ -1,0 +1,11 @@
+PASS: outstanding lease remains held through UserPutPkt callback
+PASS: XDMA errors and short/partial packet completions are reported as failures
+PASS: duplicate XDMA completion notification is suppressed
+PASS: unregister drains API calls already inside DmaSendPkt
+PASS: unregister waits for accepted packet callbacks before client removal
+PASS: DmaSendPkt pins the registration handle across every submission path
+PASS: TX completion frees each accepted skb and accounts completion errors
+PASS: network stack is stopped before DMA registrations are drained
+PASS: legacy descriptor array accommodates linear head plus maximum skb fragments
+PASS: synchronous submit failure retains skb and does not strand a stopped queue
+All Stage 4C.10 static lifecycle checks passed.

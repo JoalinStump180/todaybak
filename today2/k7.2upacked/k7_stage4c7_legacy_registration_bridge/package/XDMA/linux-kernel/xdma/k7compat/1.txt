@@ -1,0 +1,1063 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * K7 NWL-to-XDMA compatibility bootstrap and asynchronous SG request layer.
+ * Legacy PktBuf translation remains gated on target RTL/framing validation
+ * and a complete client-unregister / device-teardown contract.
+ */
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+#include <linux/math.h>
+#include <linux/list.h>
+#include <linux/io.h>
+#include "xdma_compat_internal.h"
+
+/* Defined by libxdma.c; requests are built from chunks of this size. */
+extern unsigned int desc_blen_max;
+
+static LIST_HEAD(k7dma_devices);
+static DEFINE_MUTEX(k7dma_devices_lock);
+
+int k7dma_compat_map_engine(int legacy_engine, enum k7dma_direction *dir,
+			    unsigned int *channel)
+{
+	if (!dir || !channel)
+		return -EINVAL;
+
+	switch (legacy_engine) {
+	case K7DMA_ENGINE_TX0:
+		*dir = K7DMA_DIR_H2C; *channel = 0; return 0;
+	case K7DMA_ENGINE_TX1:
+		/* TX1 is a separate logical queue sharing physical H2C0. */
+		*dir = K7DMA_DIR_H2C; *channel = 0; return 0;
+	case K7DMA_ENGINE_RX0:
+		*dir = K7DMA_DIR_C2H; *channel = 0; return 0;
+	case K7DMA_ENGINE_RX1:
+		/* RX1 is a separate logical queue sharing physical C2H0. */
+		*dir = K7DMA_DIR_C2H; *channel = 0; return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+/*
+ * Leases are per legacy logical engine, not per physical XDMA engine.
+ * TX0 and TX1 may therefore be owned independently while sharing H2C0;
+ * RX0 and RX1 similarly share C2H0. libxdma serializes requests on each
+ * physical engine's transfer queue.
+ */
+static struct k7dma_channel_lease *k7dma_lease_for(
+	struct k7dma_compat_dev *dev, int legacy_engine)
+{
+	if (!dev)
+		return NULL;
+	switch (legacy_engine) {
+	case K7DMA_ENGINE_TX0: return &dev->h2c[0];
+	case K7DMA_ENGINE_TX1: return &dev->h2c[1];
+	case K7DMA_ENGINE_RX0: return &dev->c2h[0];
+	case K7DMA_ENGINE_RX1: return &dev->c2h[1];
+	default: return NULL;
+	}
+}
+
+int k7dma_compat_attach(struct pci_dev *pdev, struct xdma_dev *xdev,
+			int h2c_count, int c2h_count,
+			struct k7dma_compat_dev **out)
+{
+	struct k7dma_compat_dev *dev;
+	int i;
+
+	if (!pdev || !xdev || !out)
+		return -EINVAL;
+	*out = NULL;
+	if (h2c_count < 0 || c2h_count < 0)
+		return -EINVAL;
+
+	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
+	if (!dev)
+		return -ENOMEM;
+
+	dev->pdev = pdev;
+	dev->xdev = xdev;
+	dev->h2c_count = h2c_count;
+	dev->c2h_count = c2h_count;
+	mutex_init(&dev->lifecycle_lock);
+	spin_lock_init(&dev->lease_lock);
+	for (i = 0; i < 2; i++) {
+		atomic_set(&dev->h2c[i].outstanding, 0);
+		atomic_set(&dev->c2h[i].outstanding, 0);
+		init_waitqueue_head(&dev->h2c[i].idle_wq);
+		init_waitqueue_head(&dev->c2h[i].idle_wq);
+	}
+	INIT_LIST_HEAD(&dev->registry_node);
+	init_waitqueue_head(&dev->clients_wq);
+	/* One physical engine per direction serves two logical K7 queues. */
+	dev->online = h2c_count >= 1 && c2h_count >= 1;
+	mutex_lock(&k7dma_devices_lock);
+	list_add_tail(&dev->registry_node, &k7dma_devices);
+	mutex_unlock(&k7dma_devices_lock);
+	*out = dev;
+	if (!dev->online)
+		dev_warn(&pdev->dev,
+			 "K7 compat attached disabled: needs H2C>=1 and C2H>=1 (found %d/%d)\n",
+			 h2c_count, c2h_count);
+	else
+		dev_info(&pdev->dev,
+			 "K7 compat lifecycle attached (H2C=%d C2H=%d); transfer path gated pending RTL validation\n",
+			 h2c_count, c2h_count);
+	return 0;
+}
+
+void k7dma_compat_detach(struct k7dma_compat_dev *dev)
+{
+	unsigned long flags;
+	int i;
+
+	if (!dev)
+		return;
+
+	/*
+	 * First close the submission gate. io_get() checks online and the
+	 * per-lease quiescing flag under lease_lock, so after this critical
+	 * section no new request can acquire a lifetime pin.
+	 */
+	mutex_lock(&k7dma_devices_lock);
+	if (!list_empty(&dev->registry_node))
+		list_del_init(&dev->registry_node);
+	mutex_unlock(&k7dma_devices_lock);
+
+	mutex_lock(&dev->lifecycle_lock);
+	spin_lock_irqsave(&dev->lease_lock, flags);
+	dev->online = false;
+	for (i = 0; i < 2; i++) {
+		dev->h2c[i].quiescing = true;
+		dev->c2h[i].quiescing = true;
+	}
+	spin_unlock_irqrestore(&dev->lease_lock, flags);
+	mutex_unlock(&dev->lifecycle_lock);
+
+	/* Existing legacy clients must unregister before device memory is freed. */
+	wait_event(dev->clients_wq,
+		   !dev->h2c[0].leased && !dev->h2c[1].leased &&
+		   !dev->c2h[0].leased && !dev->c2h[1].leased);
+
+	/*
+	 * Completion work dereferences dev/xdev until io_put(). Do not free
+	 * this object merely because teardown noticed a busy request: wait
+	 * for every accepted request to finish while libxdma is still alive.
+	 * This wait is intentionally unbounded; freeing dev on a timeout would
+	 * turn a slow completion into a use-after-free. Device-offline/abort
+	 * handling must be added before imposing a bounded removal timeout.
+	 */
+	for (i = 0; i < 2; i++) {
+		wait_event(dev->h2c[i].idle_wq,
+			   atomic_read(&dev->h2c[i].outstanding) == 0);
+		wait_event(dev->c2h[i].idle_wq,
+			   atomic_read(&dev->c2h[i].outstanding) == 0);
+	}
+
+	/* Pair with io_put()'s lease_lock-protected final wakeup. */
+	spin_lock_irqsave(&dev->lease_lock, flags);
+	spin_unlock_irqrestore(&dev->lease_lock, flags);
+	kfree(dev);
+}
+
+int k7dma_compat_claim_unique(int legacy_engine, void *owner,
+                              struct k7dma_compat_dev **out)
+{
+	struct k7dma_compat_dev *dev, *found = NULL;
+	int rv;
+
+	if (!owner || !out)
+		return -EINVAL;
+	*out = NULL;
+	mutex_lock(&k7dma_devices_lock);
+	list_for_each_entry(dev, &k7dma_devices, registry_node) {
+		if (!dev->online)
+			continue;
+		if (found) {
+			rv = -ENOTUNIQ;
+			goto out_unlock;
+		}
+		found = dev;
+	}
+	if (!found) {
+		rv = -ENODEV;
+		goto out_unlock;
+	}
+	rv = k7dma_compat_claim(found, legacy_engine, owner);
+	if (!rv)
+		*out = found;
+out_unlock:
+	mutex_unlock(&k7dma_devices_lock);
+	return rv;
+}
+
+void __iomem *k7dma_compat_bar(struct k7dma_compat_dev *dev, unsigned int bar)
+{
+	if (!dev || bar >= XDMA_BAR_NUM)
+		return NULL;
+	return dev->xdev->bar[bar];
+}
+
+int k7dma_compat_claim(struct k7dma_compat_dev *dev, int legacy_engine,
+		       void *owner)
+{
+	enum k7dma_direction dir;
+	unsigned int channel;
+	struct k7dma_channel_lease *lease;
+	unsigned long flags;
+	int rv;
+
+	if (!dev || !owner)
+		return -EINVAL;
+	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+	if (rv)
+		return rv;
+	if (!dev->online || (dir == K7DMA_DIR_H2C ? channel >= dev->h2c_count :
+						 channel >= dev->c2h_count))
+		return -ENODEV;
+	lease = k7dma_lease_for(dev, legacy_engine);
+	spin_lock_irqsave(&dev->lease_lock, flags);
+	if (lease->quiescing)
+		rv = -ESHUTDOWN;
+	else if (lease->leased)
+		rv = -EBUSY;
+	else {
+		lease->owner = owner;
+		lease->closing = false;
+		lease->leased = true;
+		rv = 0;
+	}
+	spin_unlock_irqrestore(&dev->lease_lock, flags);
+	return rv;
+}
+
+int k7dma_compat_release(struct k7dma_compat_dev *dev, int legacy_engine,
+			 void *owner)
+{
+	enum k7dma_direction dir;
+	unsigned int channel;
+	struct k7dma_channel_lease *lease;
+	unsigned long flags;
+	int rv;
+
+	if (!dev || !owner)
+		return -EINVAL;
+	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+	if (rv)
+		return rv;
+	lease = k7dma_lease_for(dev, legacy_engine);
+	spin_lock_irqsave(&dev->lease_lock, flags);
+	if (!lease->leased || lease->owner != owner)
+		rv = -EPERM;
+	else if (!lease->closing)
+		rv = -EBUSY;
+	else if (atomic_read(&lease->outstanding))
+		rv = -EBUSY;
+	else {
+		lease->closing = false;
+		lease->owner = NULL;
+		lease->leased = false;
+		rv = 0;
+	}
+	spin_unlock_irqrestore(&dev->lease_lock, flags);
+	if (!rv)
+		wake_up_all(&dev->clients_wq);
+	return rv;
+}
+
+
+/*
+ * Request lifetime accounting. Call io_get before publishing an XDMA
+ * request; call io_put only after its completion has been reaped and all
+ * callback-owned SG/buffer state is no longer reachable by XDMA.
+ */
+int k7dma_compat_io_get(struct k7dma_compat_dev *dev, int legacy_engine,
+			void *owner)
+{
+	enum k7dma_direction dir;
+	unsigned int channel;
+	struct k7dma_channel_lease *lease;
+	unsigned long flags;
+	int rv;
+
+	if (!dev || !owner)
+		return -EINVAL;
+	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+	if (rv)
+		return rv;
+	lease = k7dma_lease_for(dev, legacy_engine);
+	if (!lease)
+		return -EINVAL;
+	spin_lock_irqsave(&dev->lease_lock, flags);
+	if (!dev->online || !lease->leased || lease->owner != owner)
+		rv = -ENODEV;
+	else if (lease->quiescing || lease->closing)
+		rv = -ESHUTDOWN;
+	else {
+		atomic_inc(&lease->outstanding);
+		rv = 0;
+	}
+	spin_unlock_irqrestore(&dev->lease_lock, flags);
+	return rv;
+}
+
+void k7dma_compat_io_put(struct k7dma_compat_dev *dev, int legacy_engine,
+			 void *owner)
+{
+	enum k7dma_direction dir;
+	unsigned int channel;
+	struct k7dma_channel_lease *lease;
+	unsigned long flags;
+	int left;
+
+	if (!dev || !owner ||
+	    k7dma_compat_map_engine(legacy_engine, &dir, &channel))
+		return;
+	lease = k7dma_lease_for(dev, legacy_engine);
+	if (!lease)
+		return;
+	spin_lock_irqsave(&dev->lease_lock, flags);
+	if (WARN_ON(lease->owner != owner || atomic_read(&lease->outstanding) <= 0)) {
+		spin_unlock_irqrestore(&dev->lease_lock, flags);
+		return;
+	}
+	left = atomic_dec_return(&lease->outstanding);
+	/* Wake while holding lease_lock so detach can synchronize before free. */
+	if (!left)
+		wake_up_all(&lease->idle_wq);
+	spin_unlock_irqrestore(&dev->lease_lock, flags);
+}
+
+int k7dma_compat_begin_unregister(struct k7dma_compat_dev *dev,
+				  int legacy_engine, void *owner)
+{
+	enum k7dma_direction dir;
+	unsigned int channel;
+	struct k7dma_channel_lease *lease;
+	unsigned long flags;
+	int rv;
+
+	if (!dev || !owner)
+		return -EINVAL;
+	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+	if (rv)
+		return rv;
+	lease = k7dma_lease_for(dev, legacy_engine);
+	if (!lease)
+		return -EINVAL;
+	spin_lock_irqsave(&dev->lease_lock, flags);
+	if (!lease->leased || lease->owner != owner)
+		rv = -EPERM;
+	else {
+		lease->closing = true;
+		rv = 0;
+	}
+	spin_unlock_irqrestore(&dev->lease_lock, flags);
+	return rv;
+}
+
+int k7dma_compat_wait_idle(struct k7dma_compat_dev *dev, int legacy_engine,
+			   unsigned long timeout_jiffies)
+{
+	enum k7dma_direction dir;
+	unsigned int channel;
+	struct k7dma_channel_lease *lease;
+	int rv;
+
+	if (!dev)
+		return -EINVAL;
+	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+	if (rv)
+		return rv;
+	lease = k7dma_lease_for(dev, legacy_engine);
+	if (!lease)
+		return -EINVAL;
+	if (!wait_event_timeout(lease->idle_wq,
+				atomic_read(&lease->outstanding) == 0,
+				timeout_jiffies))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+/*
+ * One compatibility request owns the XDMA callback state until the completion
+ * worker has reaped the libxdma request. The XDMA callback itself executes
+ * under engine->lock, so it may only record status and queue work.
+ */
+struct k7dma_compat_request {
+	struct work_struct completion_work;
+	struct xdma_io_cb xdma_cb;
+	struct k7dma_compat_dev *dev;
+	struct sg_table *sgt;
+	void *owner;
+	int legacy_engine;
+	unsigned int channel;
+	bool write;
+	bool dma_mapped;
+	u64 ep_addr;
+	int xdma_status;
+	k7dma_compat_complete_fn complete;
+	void *cookie;
+};
+
+static void k7dma_compat_completion_work(struct work_struct *work)
+{
+	struct k7dma_compat_request *req = container_of(work,
+			struct k7dma_compat_request, completion_work);
+	k7dma_compat_complete_fn complete = req->complete;
+	void *cookie = req->cookie;
+	struct xdma_engine *engine = req->write ?
+		&req->dev->xdev->engine_h2c[req->channel] :
+		&req->dev->xdev->engine_c2h[req->channel];
+	unsigned long flags;
+	ssize_t result;
+
+	/*
+	 * This is the only path that reaps the request and unmaps its SG table.
+	 * libxdma's own completion helper updates engine descriptor accounting
+	 * without taking engine->lock; its in-tree caller runs under that lock.
+	 * Mirror that serialization here (including its abort/error handling).
+	 */
+	spin_lock_irqsave(&engine->lock, flags);
+	result = xdma_xfer_completion(&req->xdma_cb, req->dev->xdev,
+				      req->channel, req->write, req->ep_addr,
+				      req->sgt, req->dma_mapped, 0);
+	spin_unlock_irqrestore(&engine->lock, flags);
+	if (req->xdma_status < 0 && result == 0)
+		result = req->xdma_status;
+
+	/* No request-owned references to dev/owner are used after io_put(). */
+	k7dma_compat_io_put(req->dev, req->legacy_engine, req->owner);
+	kfree(req);
+	complete(cookie, result);
+}
+
+static void k7dma_compat_xdma_done(unsigned long cb_hndl, int err)
+{
+	struct xdma_io_cb *xdma_cb = (struct xdma_io_cb *)cb_hndl;
+	struct k7dma_compat_request *req = container_of(xdma_cb,
+			struct k7dma_compat_request, xdma_cb);
+
+	/* This callback can run while libxdma holds the engine spinlock. */
+	req->xdma_status = err;
+	if (WARN_ON_ONCE(!schedule_work(&req->completion_work)))
+		pr_err("K7 compat: duplicate XDMA completion for request %p\n", req);
+}
+
+int k7dma_compat_submit_sg(struct k7dma_compat_dev *dev, int legacy_engine,
+			   void *owner, u64 ep_addr, struct sg_table *sgt,
+			   bool dma_mapped,
+			   k7dma_compat_complete_fn complete, void *cookie)
+{
+	struct k7dma_compat_request *req;
+	enum k7dma_direction dir;
+	struct xdma_engine *engine;
+	struct scatterlist *sg;
+	unsigned int channel, desc_count = 0;
+	int i, rv;
+
+	if (!dev || !owner || !sgt || !sgt->sgl || !sgt->orig_nents ||
+	    !complete)
+		return -EINVAL;
+
+	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+	if (rv)
+		return rv;
+
+	/*
+	 * AXI-Stream packet framing: transfer_init() sets XDMA_DESC_EOP on
+	 * the final descriptor of EACH libxdma transfer. Keep one packet in
+	 * one transfer, rather than allowing this request to span the two
+	 * internal transfer slots (which could create an unintended TLAST).
+	 */
+	engine = dir == K7DMA_DIR_H2C ?
+		&dev->xdev->engine_h2c[channel] :
+		&dev->xdev->engine_c2h[channel];
+	if (!engine->desc_max || !desc_blen_max)
+		return -EINVAL;
+	/* Count the software descriptors conservatively before DMA mapping. */
+	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
+		desc_count += DIV_ROUND_UP(sg->length, desc_blen_max);
+		if (desc_count > engine->desc_max)
+			return -E2BIG;
+	}
+	if (dma_mapped && !sgt->nents)
+		return -EINVAL;
+
+	rv = k7dma_compat_io_get(dev, legacy_engine, owner);
+	if (rv)
+		return rv;
+
+	req = kzalloc(sizeof(*req), GFP_KERNEL);
+	if (!req) {
+		k7dma_compat_io_put(dev, legacy_engine, owner);
+		return -ENOMEM;
+	}
+
+	INIT_WORK(&req->completion_work, k7dma_compat_completion_work);
+	req->dev = dev;
+	req->sgt = sgt;
+	req->owner = owner;
+	req->legacy_engine = legacy_engine;
+	req->channel = channel;
+	req->write = dir == K7DMA_DIR_H2C;
+	req->dma_mapped = dma_mapped;
+	req->ep_addr = ep_addr;
+	req->complete = complete;
+	req->cookie = cookie;
+	req->xdma_cb.io_done = k7dma_compat_xdma_done;
+
+	/*
+	 * libxdma returns -EIOCBQUEUED once ownership has moved to the engine.
+	 * Every other result is a synchronous submit failure; the caller keeps
+	 * ownership of sgt and its buffers and no completion callback is issued.
+	 */
+	rv = xdma_xfer_submit_nowait(&req->xdma_cb, dev->xdev, channel,
+				     req->write, ep_addr, sgt, dma_mapped, 0);
+	if (rv != -EIOCBQUEUED) {
+		k7dma_compat_io_put(dev, legacy_engine, owner);
+		kfree(req);
+		return rv;
+	}
+
+	return 0;
+}
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Deliberately limited NWL ABI registration bridge.
+ * Packet submission is not implemented until the AXI interface/framing and
+ * legacy PktBuf ownership contract are validated; TX entry points fail closed.
+ */
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/module.h>
+#include <linux/io.h>
+#include "xdma_compat_internal.h"
+#include "xdma_compat_legacy.h"
+
+struct k7dma_legacy_handle {
+	struct k7dma_compat_dev *dev;
+	void *owner;
+	int engine;
+	int bar;
+	int pktsize;
+	UserPtrs callbacks;
+	bool unregistering;
+};
+
+void *DmaRegister(int engine, int bar, UserPtrs *uptr, int pktsize)
+{
+	struct k7dma_legacy_handle *h;
+	void __iomem *barbase;
+	int rv;
+
+	if (!uptr || bar < 0 || bar >= XDMA_BAR_NUM || pktsize <= 0 ||
+	    !uptr->UserInit || !uptr->UserPutPkt)
+		return NULL;
+
+	h = kzalloc(sizeof(*h), GFP_KERNEL);
+	if (!h)
+		return NULL;
+	h->owner = h;
+	h->engine = engine;
+	h->bar = bar;
+	h->pktsize = pktsize;
+	h->callbacks = *uptr;
+
+	rv = k7dma_compat_claim_unique(engine, h, &h->dev);
+	if (rv)
+		goto err_free;
+	barbase = k7dma_compat_bar(h->dev, bar);
+	if (!barbase || !k7dma_compat_bar(h->dev, 0)) {
+		rv = -ENODEV;
+		goto err_release;
+	}
+
+	/* Preserve the legacy version-register convention (BAR0 + 0x9000). */
+	uptr->versionReg = (unsigned long)k7dma_compat_bar(h->dev, 0) + 0x9000;
+	rv = uptr->UserInit((unsigned long)barbase, uptr->privData);
+	if (rv < 0)
+		goto err_release;
+
+	return h;
+
+err_release:
+	k7dma_compat_begin_unregister(h->dev, engine, h);
+	k7dma_compat_release(h->dev, engine, h);
+err_free:
+	kfree(h);
+	return NULL;
+}
+EXPORT_SYMBOL(DmaRegister);
+
+int DmaUnregister(void *handle)
+{
+	struct k7dma_legacy_handle *h = handle;
+	int rv;
+
+	if (!h || h->unregistering)
+		return -EINVAL;
+	h->unregistering = true;
+	rv = k7dma_compat_begin_unregister(h->dev, h->engine, h);
+	if (rv)
+		return rv;
+	rv = k7dma_compat_wait_idle(h->dev, h->engine, MAX_SCHEDULE_TIMEOUT);
+	if (rv)
+		return rv;
+	if (h->callbacks.UserRemove)
+		rv = h->callbacks.UserRemove(h, h->callbacks.privData);
+	else
+		rv = 0;
+
+	/* Always release the lease even if the client's remove callback fails. */
+	{
+		int release_rv = k7dma_compat_release(h->dev, h->engine, h);
+		if (release_rv)
+			return release_rv;
+	}
+	kfree(h);
+	return rv < 0 ? rv : 0;
+}
+EXPORT_SYMBOL(DmaUnregister);
+
+int DmaSendPkt(void *handle, PktBuf *pkts, int numpkts)
+{
+	if (!handle || !pkts || numpkts <= 0)
+		return -EINVAL;
+	/* Fail closed: legacy descriptors are not yet translated to XDMA SGs. */
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL(DmaSendPkt);
+
+int DmaSendPages(void *handle, PktBuf **pkts, int numpkts)
+{
+	if (!handle || !pkts || numpkts <= 0)
+		return -EINVAL;
+	return -EOPNOTSUPP;
+}
+EXPORT_SYMBOL(DmaSendPages);
+
+int DmaSendPages_Tx(void *handle, PktBuf **pkts, int numpkts)
+{
+	return DmaSendPages(handle, pkts, numpkts);
+}
+EXPORT_SYMBOL(DmaSendPages_Tx);
+
+void *DmaBaseAddress(int bar)
+{
+	/* The old global BAR accessor is intentionally unavailable on multi-device XDMA. */
+	return NULL;
+}
+EXPORT_SYMBOL(DmaBaseAddress);
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * K7 Ethernet skb -> packet-scoped XDMA SG adapter.
+ *
+ * This adapter deliberately creates exactly one SG table and one libxdma
+ * request for each skb. It does not split a packet into multiple transfers.
+ */
+#include <linux/errno.h>
+#include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/skbuff.h>
+#include <linux/scatterlist.h>
+
+#include "xdma_compat_internal.h"
+
+struct k7dma_skb_request {
+	struct sg_table sgt;
+	struct sk_buff *skb; /* borrowed until completion; callback owns policy */
+	k7dma_compat_complete_fn complete;
+	void *cookie;
+};
+
+static void k7dma_skb_request_complete(void *cookie, ssize_t result)
+{
+	struct k7dma_skb_request *req = cookie;
+	k7dma_compat_complete_fn complete = req->complete;
+	void *user_cookie = req->cookie;
+
+	/*
+	 * k7dma_compat_submit_sg() has reaped libxdma and unmapped the SG
+	 * table before invoking us. The skb remains valid for the caller's
+	 * completion callback, which normally performs the legacy TX cleanup.
+	 */
+	sg_free_table(&req->sgt);
+	kfree(req);
+	complete(user_cookie, result);
+}
+
+/*
+ * Construct an SG list from the skb linear head and page fragments.
+ * sg_set_buf() is used only for the skb head; page fragments are represented
+ * directly by their backing pages and offsets (no page_address() assumption).
+ */
+static int k7dma_skb_build_sgt(struct sk_buff *skb, struct sg_table *sgt)
+{
+	unsigned int nents = 0, i, idx = 0;
+	struct scatterlist *sg;
+	unsigned int head_len = skb_headlen(skb);
+
+	if (head_len)
+		nents++;
+
+	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
+		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+
+		if (skb_frag_size(frag))
+			nents++;
+	}
+	if (!nents || !skb->len)
+		return -EINVAL;
+
+	if (sg_alloc_table(sgt, nents, GFP_ATOMIC))
+		return -ENOMEM;
+
+	sg = sgt->sgl;
+	if (head_len) {
+		sg_set_buf(sg, skb->data, head_len);
+		idx++;
+		if (idx < nents)
+			sg = sg_next(sg);
+	}
+
+	for (i = 0; i < skb_shinfo(skb)->nr_frags; i++) {
+		const skb_frag_t *frag = &skb_shinfo(skb)->frags[i];
+		unsigned int len = skb_frag_size(frag);
+
+		if (!len)
+			continue;
+		sg_set_page(sg, skb_frag_page(frag), len,
+			    skb_frag_off(frag));
+		idx++;
+		if (idx < nents)
+			sg = sg_next(sg);
+	}
+
+	if (WARN_ON_ONCE(idx != nents)) {
+		sg_free_table(sgt);
+		return -EINVAL;
+	}
+	sgt->orig_nents = nents;
+	return 0;
+}
+
+int k7dma_compat_submit_skb(struct k7dma_compat_dev *dev, int legacy_engine,
+			    void *owner, struct sk_buff *skb,
+			    k7dma_compat_complete_fn complete, void *cookie)
+{
+	struct k7dma_skb_request *req;
+	int rv;
+
+	if (!dev || !owner || !skb || !complete || !skb->len)
+		return -EINVAL;
+
+	req = kzalloc(sizeof(*req), GFP_ATOMIC);
+	if (!req)
+		return -ENOMEM;
+
+	req->skb = skb;
+	req->complete = complete;
+	req->cookie = cookie;
+
+	rv = k7dma_skb_build_sgt(skb, &req->sgt);
+	if (rv) {
+		kfree(req);
+		return rv;
+	}
+
+	/*
+	 * H2C uses ep_addr=0. dma_mapped=false delegates DMA mapping and
+	 * unmapping to libxdma. The SG table and skb remain alive until
+	 * k7dma_skb_request_complete() runs after request reaping.
+	 */
+	rv = k7dma_compat_submit_sg(dev, legacy_engine, owner, 0, &req->sgt,
+				    false, k7dma_skb_request_complete, req);
+	if (rv) {
+		sg_free_table(&req->sgt);
+		kfree(req);
+		return rv;
+	}
+
+	return 0;
+}
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _K7_XDMA_COMPAT_H_
+#define _K7_XDMA_COMPAT_H_
+
+/*
+ * DESIGN HEADER ONLY — Stage 3. Not compiled or integrated.
+ * In Stage 4, use the original xdma_user.h definitions as the canonical ABI
+ * (or replace them atomically with these equivalent definitions). Do not
+ * include two definitions of PktBuf/UserPtrs in the same translation unit.
+ */
+#include <linux/types.h>
+#include <linux/pci.h>
+#include <linux/ethtool.h>
+
+struct k7dma_device;
+
+#ifndef K7DMA_TYPES_FROM_LEGACY_HEADER
+typedef struct {
+	unsigned char *pktBuf;
+	unsigned char *bufInfo;
+	unsigned int size;
+	unsigned int flags;
+	unsigned long long userInfo;
+	unsigned char *pageAddr;
+	unsigned int pageOffset;
+} PktBuf;
+
+typedef struct {
+	int LinkState;
+	int DataMismatch;
+	int Buffers;
+	int MinPktSize;
+	int MaxPktSize;
+	unsigned int TestMode;
+} UserState;
+
+#ifdef X86_64
+typedef struct {
+	u64 privData;
+	u64 versionReg;
+	unsigned int mode;
+	int (*UserInit)(u64 barbase, u64 privdata);
+	int (*UserRemove)(void *handle, u64 privdata);
+	int (*UserIntr)(void *handle, u64 privdata);
+	int (*UserGetPkt)(void *handle, PktBuf *bufs, unsigned int size, int count, u64 privdata);
+	int (*UserPutPkt)(void *handle, PktBuf *bufs, int count, u64 privdata);
+	int (*UserSetState)(void *handle, UserState *state, u64 privdata);
+	int (*UserGetState)(void *handle, UserState *state, u64 privdata);
+#ifdef PM_SUPPORT
+	int (*UserSuspend_Early)(void *handle, UserState *state, u64 privdata);
+	int (*UserSuspend_Late)(void *handle, UserState *state, u64 privdata);
+	int (*UserResume)(void *handle, UserState *state, u64 privdata);
+#endif
+} UserPtrs;
+#else
+typedef struct {
+	unsigned int privData;
+	unsigned int versionReg;
+	unsigned int mode;
+	int (*UserInit)(unsigned int barbase, unsigned int privdata);
+	int (*UserRemove)(void *handle, unsigned int privdata);
+	int (*UserIntr)(void *handle, unsigned int privdata);
+	int (*UserGetPkt)(void *handle, PktBuf *bufs, unsigned int size, int count, unsigned int privdata);
+	int (*UserPutPkt)(void *handle, PktBuf *bufs, int count, unsigned int privdata);
+	int (*UserSetState)(void *handle, UserState *state, unsigned int privdata);
+	int (*UserGetState)(void *handle, UserState *state, unsigned int privdata);
+#ifdef PM_SUPPORT
+	int (*UserSuspend_Early)(void *handle, UserState *state, unsigned int privdata);
+	int (*UserSuspend_Late)(void *handle, UserState *state, unsigned int privdata);
+	int (*UserResume)(void *handle, UserState *state, unsigned int privdata);
+#endif
+} UserPtrs;
+#endif /* X86_64 */
+#endif /* K7DMA_TYPES_FROM_LEGACY_HEADER */
+
+#define K7_PKT_SOP       0x80000000U
+#define K7_PKT_EOP       0x40000000U
+#define K7_PKT_ERROR     0x10000000U
+#define K7_PKT_UNUSED    0x00004000U
+#define K7_PKT_ALL       0x00800000U
+
+/* Legacy facade: retain exact signatures and caller-visible return semantics. */
+void *DmaRegister(int engine, int bar, UserPtrs *uptr, int pktsize);
+int DmaUnregister(void *handle);
+int DmaSendPages_Tx(void *handle, PktBuf **pkts, int numpkts);
+int DmaSendPages(void *handle, PktBuf **pkts, int numpkts);
+int DmaSendPkt(void *handle, PktBuf *pkts, int numpkts);
+void Dma_get_ringparam(void *handle, struct ethtool_ringparam *ering);
+void *DmaBaseAddress(int bar);
+int DmaMac_WriteReg(int offset, int data);
+int DmaMac_ReadReg(int offset);
+#ifdef FIFO_EMPTY_CHECK
+void DmaFifoEmptyWait(int handleId, u32 type);
+#endif
+
+/* Optional device-scoped API for new code; avoids singleton BAR globals. */
+int k7dma_device_bind(struct pci_dev *pdev, void *xdma_dev_handle,
+		      unsigned int h2c_count, unsigned int c2h_count,
+		      struct k7dma_device **out);
+void k7dma_device_unbind(struct k7dma_device *dev);
+int k7dma_readl(struct k7dma_device *dev, unsigned int bar,
+		unsigned long offset, u32 *value);
+int k7dma_writel(struct k7dma_device *dev, unsigned int bar,
+		 unsigned long offset, u32 value);
+
+#endif /* _K7_XDMA_COMPAT_H_ */
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef K7_XDMA_COMPAT_INTERNAL_H
+#define K7_XDMA_COMPAT_INTERNAL_H
+#include <linux/types.h>
+#include <linux/pci.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
+#include <linux/atomic.h>
+#include <linux/wait.h>
+#include <linux/list.h>
+#include <linux/workqueue.h>
+#include <linux/scatterlist.h>
+#include "../libxdma.h"
+#include "../../include/libxdma_api.h"
+
+struct xdma_dev;
+struct k7dma_compat_dev;
+
+/* Called from process context after the XDMA request has been reaped. */
+typedef void (*k7dma_compat_complete_fn)(void *cookie, ssize_t result);
+
+enum k7dma_legacy_engine {
+	K7DMA_ENGINE_TX0 = 0,
+	K7DMA_ENGINE_TX1 = 1,
+	K7DMA_ENGINE_RX0 = 32,
+	K7DMA_ENGINE_RX1 = 33,
+};
+
+enum k7dma_direction { K7DMA_DIR_H2C, K7DMA_DIR_C2H };
+
+struct k7dma_channel_lease {
+	void *owner;
+	bool leased;
+	bool quiescing;
+	bool closing;
+	atomic_t outstanding;
+	wait_queue_head_t idle_wq;
+};
+
+struct k7dma_compat_dev {
+	struct list_head registry_node;
+	wait_queue_head_t clients_wq;
+	struct pci_dev *pdev;
+	struct xdma_dev *xdev;
+	int h2c_count;
+	int c2h_count;
+	struct mutex lifecycle_lock;
+	spinlock_t lease_lock;
+	struct k7dma_channel_lease h2c[2];
+	struct k7dma_channel_lease c2h[2];
+	bool online;
+};
+
+int k7dma_compat_attach(struct pci_dev *pdev, struct xdma_dev *xdev,
+			int h2c_count, int c2h_count,
+			struct k7dma_compat_dev **out);
+void k7dma_compat_detach(struct k7dma_compat_dev *dev);
+/* Claim an engine only when exactly one XDMA device is registered. */
+int k7dma_compat_claim_unique(int legacy_engine, void *owner,
+			      struct k7dma_compat_dev **out);
+void __iomem *k7dma_compat_bar(struct k7dma_compat_dev *dev, unsigned int bar);
+int k7dma_compat_map_engine(int legacy_engine, enum k7dma_direction *dir,
+			    unsigned int *channel);
+int k7dma_compat_claim(struct k7dma_compat_dev *dev, int legacy_engine,
+		       void *owner);
+int k7dma_compat_release(struct k7dma_compat_dev *dev, int legacy_engine,
+			 void *owner);
+/* Pin a leased channel while a request/callback context is alive. */
+int k7dma_compat_io_get(struct k7dma_compat_dev *dev, int legacy_engine,
+			void *owner);
+void k7dma_compat_io_put(struct k7dma_compat_dev *dev, int legacy_engine,
+			 void *owner);
+/* Prevent new submissions, then wait for all request contexts to drain. */
+int k7dma_compat_begin_unregister(struct k7dma_compat_dev *dev,
+				  int legacy_engine, void *owner);
+int k7dma_compat_wait_idle(struct k7dma_compat_dev *dev, int legacy_engine,
+			   unsigned long timeout_jiffies);
+
+/*
+ * Submit one SG request on a claimed legacy logical channel. In AXI-Stream
+ * mode this API is packet-scoped: one request must represent exactly one
+ * packet, and must fit in one libxdma transfer (orig_nents <= engine->desc_max)
+ * so the driver's per-transfer XDMA_DESC_EOP does not introduce an extra TLAST.
+ * For H2C, pass ep_addr=0. On success, the caller retains ownership of the SG
+ * table and backing buffers until complete(cookie, result). dma_mapped=false
+ * asks libxdma to map/unmap the SG table; true requires a valid pre-mapped table.
+ * A synchronous error is returned directly and does not invoke complete().
+ */
+int k7dma_compat_submit_sg(struct k7dma_compat_dev *dev, int legacy_engine,
+			   void *owner, u64 ep_addr, struct sg_table *sgt,
+			   bool dma_mapped,
+			   k7dma_compat_complete_fn complete, void *cookie);
+
+
+/*
+ * Ethernet TX adapter: one skb is one packet-scoped H2C request.
+ * On successful submission, skb ownership remains with the caller's
+ * completion callback; on synchronous failure the caller retains it.
+ */
+struct sk_buff;
+int k7dma_compat_submit_skb(struct k7dma_compat_dev *dev, int legacy_engine,
+                            void *owner, struct sk_buff *skb,
+                            k7dma_compat_complete_fn complete, void *cookie);
+
+#endif
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef K7_XDMA_COMPAT_LEGACY_H
+#define K7_XDMA_COMPAT_LEGACY_H
+#include <linux/types.h>
+
+#define PKT_SOP       0x80000000U
+#define PKT_EOP       0x40000000U
+#define PKT_ERROR     0x10000000U
+#define PKT_UNUSED    0x00004000U
+#define PKT_ALL       0x00800000U
+
+typedef struct {
+	unsigned char *pktBuf;
+	unsigned char *bufInfo;
+	unsigned int size;
+	unsigned int flags;
+	unsigned long long userInfo;
+	unsigned char *pageAddr;
+	unsigned int pageOffset;
+} PktBuf;
+
+typedef struct {
+	int LinkState;
+	int DataMismatch;
+	int Buffers;
+	int MinPktSize;
+	int MaxPktSize;
+	unsigned int TestMode;
+} UserState;
+
+#ifdef CONFIG_64BIT
+typedef struct {
+	u64 privData;
+	u64 versionReg;
+	unsigned int mode;
+	int (*UserInit)(u64 barbase, u64 privdata);
+	int (*UserRemove)(void *handle, u64 privdata);
+	int (*UserIntr)(void *handle, u64 privdata);
+	int (*UserGetPkt)(void *handle, PktBuf *bufs, unsigned int size, int count, u64 privdata);
+	int (*UserPutPkt)(void *handle, PktBuf *bufs, int count, u64 privdata);
+	int (*UserSetState)(void *handle, UserState *state, u64 privdata);
+	int (*UserGetState)(void *handle, UserState *state, u64 privdata);
+} UserPtrs;
+#else
+typedef struct {
+	u32 privData;
+	u32 versionReg;
+	unsigned int mode;
+	int (*UserInit)(u32 barbase, u32 privdata);
+	int (*UserRemove)(void *handle, u32 privdata);
+	int (*UserIntr)(void *handle, u32 privdata);
+	int (*UserGetPkt)(void *handle, PktBuf *bufs, unsigned int size, int count, u32 privdata);
+	int (*UserPutPkt)(void *handle, PktBuf *bufs, int count, u32 privdata);
+	int (*UserSetState)(void *handle, UserState *state, u32 privdata);
+	int (*UserGetState)(void *handle, UserState *state, u32 privdata);
+} UserPtrs;
+#endif
+
+void *DmaRegister(int engine, int bar, UserPtrs *uptr, int pktsize);
+int DmaUnregister(void *handle);
+int DmaSendPkt(void *handle, PktBuf *pkts, int numpkts);
+int DmaSendPages(void *handle, PktBuf **pkts, int numpkts);
+int DmaSendPages_Tx(void *handle, PktBuf **pkts, int numpkts);
+void *DmaBaseAddress(int bar);
+#endif

@@ -1,0 +1,12 @@
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/libxdma.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/xdma_cdev.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/cdev_ctrl.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/cdev_events.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/cdev_sgdma.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/cdev_xvc.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/cdev_bypass.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/xdma_mod.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/xdma_thread.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_core.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_skb.o
+/mnt/data/stage4_work/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_legacy.o

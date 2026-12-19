@@ -1,0 +1,19 @@
+Legacy Ethernet client build attempt
+=====================================
+
+Command:
+make -C /usr/src/linux-headers-6.12.107+deb13-amd64 \
+  M=package/reference/legacy_k7_driver/xxgbeth0 modules \
+  EXTRA_CFLAGS='-DX86_64 -DK7_TRD -DAXI_VERSION -DX86_PC -DXENV_LINUX \
+  -DUSE_IO_MACROS -DPHYSETUP -DXGEMAC_MAC1__ -DUSE_NW_PATH0 \
+  -DMDIO_CHANGES -DPM_SUPPORT -Ipackage/reference/legacy_k7_driver/include'
+
+Result:
+The legacy Ethernet client does not build against Linux 6.12. The compiler
+reports pre-existing API incompatibilities in the 2014 driver, including
+the removed timer_list.data/init_timer interface, net_device.trans_start,
+legacy ethtool get_settings/set_settings and SET_ETHTOOL_OPS, and changed
+ndo_tx_timeout signature. The modified TX lifecycle sections were compiled
+far enough to be parsed, but the client module is NOT build-verified.
+
+The XDMA module itself builds successfully against the same headers.

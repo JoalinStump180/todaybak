@@ -1,0 +1,6 @@
+0x114e0c3f	DmaRegister	/mnt/data/stage4c10_work/c7/package/XDMA/linux-kernel/xdma/xdma	EXPORT_SYMBOL	
+0xf45cbba3	DmaUnregister	/mnt/data/stage4c10_work/c7/package/XDMA/linux-kernel/xdma/xdma	EXPORT_SYMBOL	
+0xaff7ed1d	DmaSendPkt	/mnt/data/stage4c10_work/c7/package/XDMA/linux-kernel/xdma/xdma	EXPORT_SYMBOL	
+0x3c902f83	DmaSendPages	/mnt/data/stage4c10_work/c7/package/XDMA/linux-kernel/xdma/xdma	EXPORT_SYMBOL	
+0x5fdd1d99	DmaSendPages_Tx	/mnt/data/stage4c10_work/c7/package/XDMA/linux-kernel/xdma/xdma	EXPORT_SYMBOL	
+0x0796f3d0	DmaBaseAddress	/mnt/data/stage4c10_work/c7/package/XDMA/linux-kernel/xdma/xdma	EXPORT_SYMBOL	

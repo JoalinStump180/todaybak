@@ -1,0 +1,10 @@
+make: Entering directory '/usr/src/linux-headers-6.12.107+deb13-amd64'
+CC [M]  k7compat/xdma_compat_core.o
+LD [M]  xdma.o
+MODPOST Module.symvers
+CC [M]  xdma.mod.o
+LD [M]  xdma.ko
+BTF [M] xdma.ko
+make: Leaving directory '/usr/src/linux-headers-6.12.107+deb13-amd64'
+
+Exit status: 0

@@ -1,0 +1,6 @@
+# Merge this object into the existing XDMA composite module object list.
+# Example: xdma-y += k7compat/xdma_compat_core.o
+# Do NOT build this as a second PCI driver/module.
+
+# Stage 4C.3 Ethernet skb packet adapter
+xdma-y += k7compat/xdma_compat_skb.o

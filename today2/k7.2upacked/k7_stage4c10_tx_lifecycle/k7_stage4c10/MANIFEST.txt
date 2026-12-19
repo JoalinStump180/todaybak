@@ -1,0 +1,8 @@
+Stage 4C.10 artifact manifest
+XDMA build target: Linux headers 6.12.107+deb13-amd64
+XDMA build result: PASS
+Static lifecycle checks: 10/10 PASS
+Legacy Ethernet client build: NOT VERIFIED (2014 API incompatibilities with Linux 6.12)
+Hardware/FPGA test: NOT RUN
+Forced hardware abort: NOT IMPLEMENTED; see README_stage4c10.md
+xdma.ko SHA-256: 642e2a2ac2c475460cb9ba9bbffce8dbbf180b5a1f6f9fef3daaf92afffe491b

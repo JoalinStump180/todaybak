@@ -1,0 +1,50 @@
+make: Entering directory '/usr/src/linux-headers-6.12.107+deb13-amd64'
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/Makefile:17: XVC_FLAGS: .
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.o
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/xdma_cdev.o
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c: In function 'enable_msi_msix':
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c:1859:73: warning: suggest braces around empty body in an 'if' statement [-Wempty-body]
+ 1859 |                         dbg_init("Couldn't enable MSI-X mode: %d\n", rv);
+      |                                                                         ^
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c:1869:71: warning: suggest braces around empty body in an 'if' statement [-Wempty-body]
+ 1869 |                         dbg_init("Couldn't enable MSI mode: %d\n", rv);
+      |                                                                       ^
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c: In function 'irq_msi_setup':
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c:2132:70: warning: suggest braces around empty body in an 'else' statement [-Wempty-body]
+ 2132 |                 dbg_init("Using IRQ#%d with 0x%p\n", pdev->irq, xdev);
+      |                                                                      ^
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c: In function 'irq_legacy_setup':
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c:2173:70: warning: suggest braces around empty body in an 'else' statement [-Wempty-body]
+ 2173 |                 dbg_init("Using IRQ#%d with 0x%p\n", pdev->irq, xdev);
+      |                                                                      ^
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c: In function 'engine_cyclic_stop':
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/libxdma.c:2673:55: warning: suggest braces around empty body in an 'else' statement [-Wempty-body]
+ 2673 |                                          engine->name);
+      |                                                       ^
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_ctrl.o
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_ctrl.c: In function 'char_ctrl_read':
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_ctrl.c:61:68: warning: suggest braces around empty body in an 'if' statement [-Wempty-body]
+   61 |                 dbg_sg("Copy to userspace failed but continuing\n");
+      |                                                                    ^
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_events.o
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_sgdma.o
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_events.c: In function 'char_events_read':
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_events.c:58:60: warning: suggest braces around empty body in an 'if' statement [-Wempty-body]
+   58 |                 dbg_sg("wait_event_interruptible=%d\n", rv);
+      |                                                            ^
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_events.c:72:63: warning: suggest braces around empty body in an 'if' statement [-Wempty-body]
+   72 |                 dbg_sg("Copy to user failed but continuing\n");
+      |                                                               ^
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_xvc.o
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/cdev_bypass.o
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/xdma_mod.o
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/xdma_thread.o
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_core.o
+  LD [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/xdma.o
+/mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/Makefile:17: XVC_FLAGS: .
+  MODPOST /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/Module.symvers
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/xdma.mod.o
+  CC [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/.module-common.o
+  LD [M]  /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/xdma.ko
+  BTF [M] /mnt/data/stage4c_work/package/XDMA/linux-kernel/xdma/xdma.ko
+make: Leaving directory '/usr/src/linux-headers-6.12.107+deb13-amd64'

@@ -1,0 +1,189 @@
+diff -ruN /mnt/data/stage4c_baseline/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_core.c package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_core.c
+--- /mnt/data/stage4c_baseline/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_core.c	2026-12-12 14:24:51.000000000 +0000
++++ package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_core.c	2026-12-12 15:02:20.466839859 +0000
+@@ -8,8 +8,12 @@
+ #include <linux/kernel.h>
+ #include <linux/slab.h>
+ #include <linux/string.h>
++#include <linux/math.h>
+ #include "xdma_compat_internal.h"
+ 
++/* Defined by libxdma.c; requests are built from chunks of this size. */
++extern unsigned int desc_blen_max;
++
+ int k7dma_compat_map_engine(int legacy_engine, enum k7dma_direction *dir,
+ 			    unsigned int *channel)
+ {
+@@ -20,23 +24,36 @@
+ 	case K7DMA_ENGINE_TX0:
+ 		*dir = K7DMA_DIR_H2C; *channel = 0; return 0;
+ 	case K7DMA_ENGINE_TX1:
+-		*dir = K7DMA_DIR_H2C; *channel = 1; return 0;
++		/* TX1 is a separate logical queue sharing physical H2C0. */
++		*dir = K7DMA_DIR_H2C; *channel = 0; return 0;
+ 	case K7DMA_ENGINE_RX0:
+ 		*dir = K7DMA_DIR_C2H; *channel = 0; return 0;
+ 	case K7DMA_ENGINE_RX1:
+-		*dir = K7DMA_DIR_C2H; *channel = 1; return 0;
++		/* RX1 is a separate logical queue sharing physical C2H0. */
++		*dir = K7DMA_DIR_C2H; *channel = 0; return 0;
+ 	default:
+ 		return -EINVAL;
+ 	}
+ }
+ 
++/*
++ * Leases are per legacy logical engine, not per physical XDMA engine.
++ * TX0 and TX1 may therefore be owned independently while sharing H2C0;
++ * RX0 and RX1 similarly share C2H0. libxdma serializes requests on each
++ * physical engine's transfer queue.
++ */
+ static struct k7dma_channel_lease *k7dma_lease_for(
+-	struct k7dma_compat_dev *dev, enum k7dma_direction dir,
+-	unsigned int channel)
++	struct k7dma_compat_dev *dev, int legacy_engine)
+ {
+-	if (!dev || channel > 1)
++	if (!dev)
+ 		return NULL;
+-	return dir == K7DMA_DIR_H2C ? &dev->h2c[channel] : &dev->c2h[channel];
++	switch (legacy_engine) {
++	case K7DMA_ENGINE_TX0: return &dev->h2c[0];
++	case K7DMA_ENGINE_TX1: return &dev->h2c[1];
++	case K7DMA_ENGINE_RX0: return &dev->c2h[0];
++	case K7DMA_ENGINE_RX1: return &dev->c2h[1];
++	default: return NULL;
++	}
+ }
+ 
+ int k7dma_compat_attach(struct pci_dev *pdev, struct xdma_dev *xdev,
+@@ -68,12 +85,12 @@
+ 		init_waitqueue_head(&dev->h2c[i].idle_wq);
+ 		init_waitqueue_head(&dev->c2h[i].idle_wq);
+ 	}
+-	/* The legacy K7 mapping requires channel 0 and 1 in both directions. */
+-	dev->online = h2c_count >= 2 && c2h_count >= 2;
++	/* One physical engine per direction serves two logical K7 queues. */
++	dev->online = h2c_count >= 1 && c2h_count >= 1;
+ 	*out = dev;
+ 	if (!dev->online)
+ 		dev_warn(&pdev->dev,
+-			 "K7 compat attached disabled: needs H2C>=2 and C2H>=2 (found %d/%d)\n",
++			 "K7 compat attached disabled: needs H2C>=1 and C2H>=1 (found %d/%d)\n",
+ 			 h2c_count, c2h_count);
+ 	else
+ 		dev_info(&pdev->dev,
+@@ -125,7 +142,7 @@
+ 	if (!dev->online || (dir == K7DMA_DIR_H2C ? channel >= dev->h2c_count :
+ 						 channel >= dev->c2h_count))
+ 		return -ENODEV;
+-	lease = k7dma_lease_for(dev, dir, channel);
++	lease = k7dma_lease_for(dev, legacy_engine);
+ 	spin_lock_irqsave(&dev->lease_lock, flags);
+ 	if (lease->quiescing)
+ 		rv = -ESHUTDOWN;
+@@ -155,7 +172,7 @@
+ 	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+ 	if (rv)
+ 		return rv;
+-	lease = k7dma_lease_for(dev, dir, channel);
++	lease = k7dma_lease_for(dev, legacy_engine);
+ 	spin_lock_irqsave(&dev->lease_lock, flags);
+ 	if (!lease->leased || lease->owner != owner)
+ 		rv = -EPERM;
+@@ -193,7 +210,7 @@
+ 	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+ 	if (rv)
+ 		return rv;
+-	lease = k7dma_lease_for(dev, dir, channel);
++	lease = k7dma_lease_for(dev, legacy_engine);
+ 	if (!lease)
+ 		return -EINVAL;
+ 	spin_lock_irqsave(&dev->lease_lock, flags);
+@@ -221,7 +238,7 @@
+ 	if (!dev || !owner ||
+ 	    k7dma_compat_map_engine(legacy_engine, &dir, &channel))
+ 		return;
+-	lease = k7dma_lease_for(dev, dir, channel);
++	lease = k7dma_lease_for(dev, legacy_engine);
+ 	if (!lease)
+ 		return;
+ 	spin_lock_irqsave(&dev->lease_lock, flags);
+@@ -249,7 +266,7 @@
+ 	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+ 	if (rv)
+ 		return rv;
+-	lease = k7dma_lease_for(dev, dir, channel);
++	lease = k7dma_lease_for(dev, legacy_engine);
+ 	if (!lease)
+ 		return -EINVAL;
+ 	spin_lock_irqsave(&dev->lease_lock, flags);
+@@ -276,7 +293,7 @@
+ 	rv = k7dma_compat_map_engine(legacy_engine, &dir, &channel);
+ 	if (rv)
+ 		return rv;
+-	lease = k7dma_lease_for(dev, dir, channel);
++	lease = k7dma_lease_for(dev, legacy_engine);
+ 	if (!lease)
+ 		return -EINVAL;
+ 	if (!wait_event_timeout(lease->idle_wq,
+@@ -359,8 +376,9 @@
+ 	struct k7dma_compat_request *req;
+ 	enum k7dma_direction dir;
+ 	struct xdma_engine *engine;
+-	unsigned int channel;
+-	int rv;
++	struct scatterlist *sg;
++	unsigned int channel, desc_count = 0;
++	int i, rv;
+ 
+ 	if (!dev || !owner || !sgt || !sgt->sgl || !sgt->orig_nents ||
+ 	    !complete)
+@@ -370,12 +388,23 @@
+ 	if (rv)
+ 		return rv;
+ 
+-	/* libxdma's request object has exactly two transfer slots. */
++	/*
++	 * AXI-Stream packet framing: transfer_init() sets XDMA_DESC_EOP on
++	 * the final descriptor of EACH libxdma transfer. Keep one packet in
++	 * one transfer, rather than allowing this request to span the two
++	 * internal transfer slots (which could create an unintended TLAST).
++	 */
+ 	engine = dir == K7DMA_DIR_H2C ?
+ 		&dev->xdev->engine_h2c[channel] :
+ 		&dev->xdev->engine_c2h[channel];
+-	if (!engine->desc_max || sgt->orig_nents > 2U * engine->desc_max)
+-		return -E2BIG;
++	if (!engine->desc_max || !desc_blen_max)
++		return -EINVAL;
++	/* Count the software descriptors conservatively before DMA mapping. */
++	for_each_sg(sgt->sgl, sg, sgt->orig_nents, i) {
++		desc_count += DIV_ROUND_UP(sg->length, desc_blen_max);
++		if (desc_count > engine->desc_max)
++			return -E2BIG;
++	}
+ 	if (dma_mapped && !sgt->nents)
+ 		return -EINVAL;
+ 
+diff -ruN /mnt/data/stage4c_baseline/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_internal.h package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_internal.h
+--- /mnt/data/stage4c_baseline/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_internal.h	2026-12-12 14:22:08.000000000 +0000
++++ package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_internal.h	2026-12-12 15:02:20.466409684 +0000
+@@ -70,10 +70,13 @@
+ 			   unsigned long timeout_jiffies);
+ 
+ /*
+- * Submit one SG request on a claimed legacy channel. On success, ownership of
+- * the SG table and its backing buffers remains with the caller but they must
+- * stay valid until complete(cookie, result) runs. dma_mapped=false asks
+- * libxdma to map/unmap the SG table; true requires a valid pre-mapped table.
++ * Submit one SG request on a claimed legacy logical channel. In AXI-Stream
++ * mode this API is packet-scoped: one request must represent exactly one
++ * packet, and must fit in one libxdma transfer (orig_nents <= engine->desc_max)
++ * so the driver's per-transfer XDMA_DESC_EOP does not introduce an extra TLAST.
++ * For H2C, pass ep_addr=0. On success, the caller retains ownership of the SG
++ * table and backing buffers until complete(cookie, result). dma_mapped=false
++ * asks libxdma to map/unmap the SG table; true requires a valid pre-mapped table.
+  * A synchronous error is returned directly and does not invoke complete().
+  */
+ int k7dma_compat_submit_sg(struct k7dma_compat_dev *dev, int legacy_engine,

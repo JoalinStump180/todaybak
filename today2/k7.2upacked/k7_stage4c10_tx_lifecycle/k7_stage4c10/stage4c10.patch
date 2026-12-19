@@ -1,0 +1,538 @@
+--- Stage4C7/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_core.c
++++ Stage4C10/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_core.c
+@@ -399,6 +399,8 @@
+ 	bool dma_mapped;
+ 	u64 ep_addr;
+ 	int xdma_status;
++	size_t expected_len;
++	atomic_t callback_seen;
+ 	k7dma_compat_complete_fn complete;
+ 	void *cookie;
+ };
+@@ -426,13 +428,29 @@
+ 				      req->channel, req->write, req->ep_addr,
+ 				      req->sgt, req->dma_mapped, 0);
+ 	spin_unlock_irqrestore(&engine->lock, flags);
+-	if (req->xdma_status < 0 && result == 0)
++	/*
++	 * A packet is atomic at this API boundary: any XDMA error or short
++	 * transfer is a failed packet, even if libxdma reports partial bytes.
++	 */
++	if (req->xdma_status < 0)
+ 		result = req->xdma_status;
+-
+-	/* No request-owned references to dev/owner are used after io_put(). */
+-	k7dma_compat_io_put(req->dev, req->legacy_engine, req->owner);
+-	kfree(req);
+-	complete(cookie, result);
++	else if (result >= 0 && result != req->expected_len)
++		result = -EIO;
++
++	/*
++	 * Keep the lease outstanding through the client callback. Unregister
++	 * waits for this count, so it cannot free the legacy handle or client
++	 * private data while UserPutPkt is still executing.
++	 */
++	{
++		struct k7dma_compat_dev *dev = req->dev;
++		int legacy_engine = req->legacy_engine;
++		void *owner = req->owner;
++
++		kfree(req);
++		complete(cookie, result);
++		k7dma_compat_io_put(dev, legacy_engine, owner);
++	}
+ }
+ 
+ static void k7dma_compat_xdma_done(unsigned long cb_hndl, int err)
+@@ -442,9 +460,11 @@
+ 			struct k7dma_compat_request, xdma_cb);
+ 
+ 	/* This callback can run while libxdma holds the engine spinlock. */
++	if (WARN_ON_ONCE(atomic_xchg(&req->callback_seen, 1)))
++		return;
+ 	req->xdma_status = err;
+ 	if (WARN_ON_ONCE(!schedule_work(&req->completion_work)))
+-		pr_err("K7 compat: duplicate XDMA completion for request %p\n", req);
++		pr_err("K7 compat: completion work already queued for request %p\\n", req);
+ }
+ 
+ int k7dma_compat_submit_sg(struct k7dma_compat_dev *dev, int legacy_engine,
+@@ -457,6 +477,7 @@
+ 	struct xdma_engine *engine;
+ 	struct scatterlist *sg;
+ 	unsigned int channel, desc_count = 0;
++	size_t total_len = 0;
+ 	int i, rv;
+ 
+ 	if (!dev || !owner || !sgt || !sgt->sgl || !sgt->orig_nents ||
+@@ -483,6 +504,9 @@
+ 		desc_count += DIV_ROUND_UP(sg->length, desc_blen_max);
+ 		if (desc_count > engine->desc_max)
+ 			return -E2BIG;
++		if (check_add_overflow(total_len, (size_t)sg->length,
++				       &total_len))
++			return -EOVERFLOW;
+ 	}
+ 	if (dma_mapped && !sgt->nents)
+ 		return -EINVAL;
+@@ -500,6 +524,7 @@
+ 	INIT_WORK(&req->completion_work, k7dma_compat_completion_work);
+ 	req->dev = dev;
+ 	req->sgt = sgt;
++	req->expected_len = total_len;
+ 	req->owner = owner;
+ 	req->legacy_engine = legacy_engine;
+ 	req->channel = channel;
+@@ -508,6 +533,7 @@
+ 	req->ep_addr = ep_addr;
+ 	req->complete = complete;
+ 	req->cookie = cookie;
++	atomic_set(&req->callback_seen, 0);
+ 	req->xdma_cb.io_done = k7dma_compat_xdma_done;
+ 
+ 	/*
+--- Stage4C9/stage4c9/xgadapter_stage4c9.c
++++ Stage4C10/stage4c9/xgadapter_stage4c9.c
+@@ -267,7 +267,7 @@
+ /** @name Buffers to handle multi-fragment packets 
+  * @{
+  */
+-PktBuf Pkt[MAX_SKB_FRAGS];
++PktBuf Pkt[MAX_SKB_FRAGS + 1];
+ /*@}*/
+ 
+ 
+@@ -979,15 +979,14 @@
+ 	total_frags = skb_shinfo(skb)->nr_frags + 1;
+     log_verbose(KERN_INFO "Sending %d fragments\n", total_frags);
+ 
+-    /* Update stats */
+-    if (lp->max_frags_in_a_packet < total_frags) {
++    /* Count the largest observed packet layout; packet stats are committed
++     * only after XDMA accepts ownership of the skb.
++     */
++    if (lp->max_frags_in_a_packet < total_frags)
+         lp->max_frags_in_a_packet = total_frags;
+-    }
+-    lp->stats.tx_packets++;
+-
+-    /* First, send the first fragment */
++
++    /* First, describe the linear head and page fragments. */
+     len = skb_headlen(skb);
+-    lp->stats.tx_bytes += skb->len;
+ 
+     Pkt[0].pktBuf = skb->data;
+     Pkt[0].bufInfo = (unsigned char *)skb;
+@@ -1044,12 +1043,23 @@
+         Pkt[0].userInfo = skb->len;
+         Pkt[ndesc - 1].flags |= PKT_EOP;
+ 
++        /*
++         * Reserve the outstanding count before submission: completion may
++         * run on another CPU before DmaSendPkt returns. Roll it back only
++         * on synchronous failure, for which no completion is issued.
++         */
++        lp->tx_pkts++;
+         result = DmaSendPkt(lp->TxHandle, Pkt, ndesc);
+         if (result == 1) {
+-            lp->tx_pkts += 1;
++            lp->stats.tx_packets++;
++            lp->stats.tx_bytes += skb->len;
+         } else {
+-            if (!netif_queue_stopped(dev))
+-                netif_stop_queue(dev);
++            if (lp->tx_pkts > 0)
++                lp->tx_pkts--;
++            /*
++             * NETDEV_TX_BUSY leaves skb ownership with the networking stack.
++             * Do not stop the queue here: no completion exists to wake it.
++             */
+             return XST_FAILURE;
+         }
+     }
+@@ -1854,78 +1864,47 @@
+     return 0;
+ }
+ #ifdef X86_64
+-int myTxPutPkt(void * handle, PktBuf * vaddr, int numpkts, u64 privdata)
+-{
+-#else
+-int myTxPutPkt(void * handle, PktBuf * vaddr, int numpkts, unsigned int privdata)
+-{
+-#endif
+-    struct net_device *ndev = NULL;
+-    struct net_local *lp = NULL;
+-	struct sk_buff *skb;
+-    PktBuf * pbuf;
++int myTxPutPkt(void *handle, PktBuf *vaddr, int numpkts, u64 privdata)
++#else
++int myTxPutPkt(void *handle, PktBuf *vaddr, int numpkts, unsigned int privdata)
++#endif
++{
++    struct net_device *ndev = (struct net_device *)privdata;
++    struct net_local *lp;
+     int i;
+ 
+-   /* Get instance context information */
+-    ndev = (struct net_device *)privdata;
++    if (!ndev || !vaddr || numpkts <= 0)
++        return -EINVAL;
+ 
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 28)
+     lp = netdev_priv(ndev);
+-#else    	
+-    lp = (struct net_local *) ndev->priv;
+-#endif    
+-
+-
+-    if((lp->DriverState != READY) && (lp->DriverState != UNREGISTERING))
+-    {
+-#ifdef PM_SUPPORT
+-	if( lp->DriverState != PM_SUSPEND)
+-#endif
+-        {
+-        printk("xenet driver is not ready\n");
+-        return -1;
+-        }
+-    }
+-
+-	//spin_lock_bh(&XTE_tx_spinlock);
+-    for(i=0; i<numpkts; i++)
+-    {
+-        pbuf = &(vaddr[i]);
+-
+-        /* get ptr to skb */
+-        skb = (struct sk_buff *) pbuf->bufInfo;
+-
+-	if (skb)
+-	    dev_kfree_skb(skb);
+-
+-        if(lp->tx_pkts)
+-            lp->tx_pkts -= 1;
+-    }
+-	//spin_unlock_bh(&XTE_tx_spinlock);
+-
+-#ifdef USE_LATER /* Commented out for now - has not been tested */
+-    if(lp->deferred_skb)
+-    {
+-        int retval;
+-        spin_lock_bh(&XTE_spinlock);
+-        skb = lp->deferred_skb;
+-        lp->deferred_skb = NULL;
+-        retval = xenet_DSI(skb, ndev);
+-        printk("Calling DSI for deferred skb %p returns %d\n", skb, retval);
+-        spin_unlock_bh(&XTE_spinlock);
+-    }
+-#endif
+-
+-#ifdef PM_SUPPORT
+-    if( lp->DriverState != PM_SUSPEND ) 
+-#endif
+-{       
+-    if(netif_queue_stopped(ndev))
+-        netif_wake_queue(ndev);    
+-}
+-
+-
+-    return 0; 
++#else
++    lp = (struct net_local *)ndev->priv;
++#endif
++
++    /*
++     * Sole owner-release path for accepted TX skbs. Do not reject a
++     * completion because the interface is closing or unregistering.
++     */
++    spin_lock_bh(&XTE_spinlock);
++    for (i = 0; i < numpkts; i++) {
++        struct sk_buff *skb = (struct sk_buff *)vaddr[i].bufInfo;
++
++        if (vaddr[i].flags & PKT_ERROR)
++            lp->stats.tx_errors++;
++        if (skb)
++            dev_kfree_skb_any(skb);
++        if (lp->tx_pkts > 0)
++            lp->tx_pkts--;
++    }
++
++    /* Both success and error completions release one queue slot. */
++    if (lp->DriverState == READY && netif_running(ndev) &&
++        netif_queue_stopped(ndev))
++        netif_wake_queue(ndev);
++    spin_unlock_bh(&XTE_spinlock);
++
++    return 0;
+ }
+ #ifdef X86_64
+ int mySetState(void * handle, UserState * ustate, u64 privdata)
+@@ -2163,31 +2142,47 @@
+ 
+ static void /*__exit*/ xtenet_cleanup(void)
+ {
+-    struct net_local *lp = NULL;
++    struct net_local *lp;
+     int state;
+ 
+-    printk(KERN_INFO "Unregistering Xilinx GigE driver from kernel.\n");
++    printk(KERN_INFO "Unregistering Xilinx GigE driver from kernel.\\n");
++    if (!ndev)
++        return;
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(2, 6, 28)
+     lp = netdev_priv(ndev);
+-#else    	
+-    lp = (struct net_local *) ndev->priv;
+-#endif    
+-
+-    /* Save state for checking later the state of the driver */
++#else
++    lp = (struct net_local *)ndev->priv;
++#endif
++
+     state = lp->DriverState;
+     lp->DriverState = UNREGISTERING;
+-    DmaUnregister(lp->TxHandle);
+-    DmaUnregister(lp->RxHandle);
+-    mdelay(2000);
+-
+-    /* Driver could have failed at different points of the initialization
+-     * process. Check for the state conditions first before freeing up
+-     * resources, to avoid kernel oops.
++
++    /*
++     * Remove the netdev first so no new ndo_start_xmit call can race
++     * with closing the DMA registration.
+      */
+-    if(state == READY)
++    if (state == READY)
+         unregister_netdev(ndev);
+-    if(ndev != NULL)
+-        free_netdev(ndev);
++    else
++        netif_stop_queue(ndev);
++
++    /*
++     * DmaUnregister closes submission and drains accepted requests,
++     * including UserPutPkt callbacks. Keep netdev private data alive
++     * until both channel callbacks have drained.
++     */
++    if (lp->TxHandle) {
++        DmaUnregister(lp->TxHandle);
++        lp->TxHandle = NULL;
++    }
++    if (lp->RxHandle) {
++        DmaUnregister(lp->RxHandle);
++        lp->RxHandle = NULL;
++    }
++
++    free_netdev(ndev);
++    ndev = NULL;
+ }
+ 
+ module_init(xtenet_init);
+--- Stage4C9/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_legacy.c
++++ Stage4C10/package/XDMA/linux-kernel/xdma/k7compat/xdma_compat_legacy.c
+@@ -1,8 +1,8 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /*
+- * Deliberately limited NWL ABI registration bridge.
+- * Packet submission is not implemented until the AXI interface/framing and
+- * legacy PktBuf ownership contract are validated; TX entry points fail closed.
++ * NWL ABI registration bridge with packet-scoped skb TX ownership.
++ * The registration lease stays outstanding through the complete client
++ * callback, so unregister cannot retire the handle while callbacks run.
+  */
+ #include <linux/errno.h>
+ #include <linux/kernel.h>
+@@ -10,6 +10,9 @@
+ #include <linux/module.h>
+ #include <linux/io.h>
+ #include <linux/skbuff.h>
++#include <linux/spinlock.h>
++#include <linux/wait.h>
++#include <linux/atomic.h>
+ #include "xdma_compat_internal.h"
+ #include "xdma_compat_legacy.h"
+ 
+@@ -25,8 +28,34 @@
+ 	int bar;
+ 	int pktsize;
+ 	UserPtrs callbacks;
++	/* DmaSendPkt may run from ndo_start_xmit (atomic context). */
++	spinlock_t state_lock;
++	wait_queue_head_t active_wq;
++	atomic_t active_calls;
+ 	bool unregistering;
+ };
++
++static bool k7dma_legacy_enter(struct k7dma_legacy_handle *h)
++{
++	unsigned long flags;
++	bool entered = false;
++
++	if (!h)
++		return false;
++	spin_lock_irqsave(&h->state_lock, flags);
++	if (!h->unregistering) {
++		atomic_inc(&h->active_calls);
++		entered = true;
++	}
++	spin_unlock_irqrestore(&h->state_lock, flags);
++	return entered;
++}
++
++static void k7dma_legacy_exit(struct k7dma_legacy_handle *h)
++{
++	if (atomic_dec_and_test(&h->active_calls))
++		wake_up_all(&h->active_wq);
++}
+ 
+ void *DmaRegister(int engine, int bar, UserPtrs *uptr, int pktsize)
+ {
+@@ -42,6 +71,9 @@
+ 	if (!h)
+ 		return NULL;
+ 	h->owner = h;
++	spin_lock_init(&h->state_lock);
++	init_waitqueue_head(&h->active_wq);
++	atomic_set(&h->active_calls, 0);
+ 	h->engine = engine;
+ 	h->bar = bar;
+ 	h->pktsize = pktsize;
+@@ -76,23 +108,50 @@
+ int DmaUnregister(void *handle)
+ {
+ 	struct k7dma_legacy_handle *h = handle;
++	unsigned long flags;
+ 	int rv;
+ 
+-	if (!h || h->unregistering)
++	if (!h)
+ 		return -EINVAL;
++
++	/* Close the public entry point before closing the channel lease. */
++	spin_lock_irqsave(&h->state_lock, flags);
++	if (h->unregistering) {
++		spin_unlock_irqrestore(&h->state_lock, flags);
++		return -EALREADY;
++	}
+ 	h->unregistering = true;
++	spin_unlock_irqrestore(&h->state_lock, flags);
++
+ 	rv = k7dma_compat_begin_unregister(h->dev, h->engine, h);
+-	if (rv)
++	if (rv) {
++		spin_lock_irqsave(&h->state_lock, flags);
++		h->unregistering = false;
++		spin_unlock_irqrestore(&h->state_lock, flags);
+ 		return rv;
++	}
++
++	/*
++	 * Drain callers which entered before unregistering was published.
++	 * Any such caller that has not yet acquired an XDMA lease reference
++	 * will now fail submission and return without transferring skb ownership.
++	 */
++	wait_event(h->active_wq, atomic_read(&h->active_calls) == 0);
++
++	/*
++	 * The compatibility outstanding count includes the entire completion
++	 * callback. It must not be dropped until UserPutPkt has returned.
++	 */
+ 	rv = k7dma_compat_wait_idle(h->dev, h->engine, MAX_SCHEDULE_TIMEOUT);
+ 	if (rv)
+ 		return rv;
++
+ 	if (h->callbacks.UserRemove)
+ 		rv = h->callbacks.UserRemove(h, h->callbacks.privData);
+ 	else
+ 		rv = 0;
+ 
+-	/* Always release the lease even if the client's remove callback fails. */
++	/* Release the channel even when the client's remove callback reports error. */
+ 	{
+ 		int release_rv = k7dma_compat_release(h->dev, h->engine, h);
+ 		if (release_rv)
+@@ -124,29 +183,48 @@
+ 	unsigned int total = 0;
+ 	int i, rv;
+ 
+-	if (!h || !pkts || numpkts <= 0 || numpkts > MAX_SKB_FRAGS + 1)
++	if (!h)
+ 		return -EINVAL;
++	if (!k7dma_legacy_enter(h))
++		return -ESHUTDOWN;
++
++	if (!pkts || numpkts <= 0 || numpkts > MAX_SKB_FRAGS + 1) {
++		rv = -EINVAL;
++		goto out;
++	}
+ 	/* The legacy Ethernet contract stores the skb only in descriptor zero. */
+ 	if (!pkts[0].bufInfo || !(pkts[0].flags & PKT_SOP) ||
+-	    !(pkts[numpkts - 1].flags & PKT_EOP))
+-		return -EINVAL;
++	    !(pkts[numpkts - 1].flags & PKT_EOP)) {
++		rv = -EINVAL;
++		goto out;
++	}
+ 	skb = (struct sk_buff *)pkts[0].bufInfo;
+ 	if (!skb->len || numpkts != skb_shinfo(skb)->nr_frags +
+-				       !!skb_headlen(skb))
+-		return -EINVAL;
++				       !!skb_headlen(skb)) {
++		rv = -EINVAL;
++		goto out;
++	}
+ 	for (i = 0; i < numpkts; i++) {
+ 		if (!pkts[i].pktBuf || !pkts[i].size ||
+-		    (i && pkts[i].bufInfo))
+-			return -EINVAL;
+-		if (check_add_overflow(total, pkts[i].size, &total))
+-			return -EOVERFLOW;
+-	}
+-	if (total != skb->len)
+-		return -EINVAL;
++		    (i && pkts[i].bufInfo)) {
++			rv = -EINVAL;
++			goto out;
++		}
++		if (check_add_overflow(total, pkts[i].size, &total)) {
++			rv = -EOVERFLOW;
++			goto out;
++		}
++	}
++	if (total != skb->len) {
++		rv = -EINVAL;
++		goto out;
++	}
+ 
+ 	completion = kzalloc(sizeof(*completion), GFP_ATOMIC);
+-	if (!completion)
+-		return -ENOMEM;
++	if (!completion) {
++		rv = -ENOMEM;
++		goto out;
++	}
+ 	completion->handle = h;
+ 	/* Preserve the first descriptor's ownership token for UserPutPkt(). */
+ 	completion->packet = pkts[0];
+@@ -156,10 +234,13 @@
+ 				    k7dma_legacy_tx_complete, completion);
+ 	if (rv) {
+ 		kfree(completion);
+-		return rv;
+-	}
+-	/* Packet-level API: exactly one skb accepted, irrespective of fragments. */
+-	return 1;
++		goto out;
++	}
++	/* One accepted skb is completed once, regardless of fragment count. */
++	rv = 1;
++out:
++	k7dma_legacy_exit(h);
++	return rv;
+ }
+ EXPORT_SYMBOL(DmaSendPkt);
+ 
