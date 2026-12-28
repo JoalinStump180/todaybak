@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<GPIFIITimingSimulation version="1">
+  <Clock>100</Clock>
+  <BufferSize>64</BufferSize>
+  <WaterMark>0</WaterMark>
+  <Scenario Name="COMMAND_READ" CurrentThread="Thread0" />
+  <Scenario Name="RESPONSE_WRITE" CurrentThread="Thread1" />
+  <Scenario Name="PIPE_IN_READ" CurrentThread="Thread2" />
+  <Scenario Name="PIPE_OUT_WRITE" CurrentThread="Thread3" />
+</GPIFIITimingSimulation>
